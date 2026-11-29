@@ -50,6 +50,7 @@ from app.field_detection.providers.base import (
     FieldDetectionProvider,
 )
 from app.field_detection.quality import ExtractionQuality, score_extraction
+from app.field_detection.som_grounding import SetOfMarkGroundingEngine
 
 logger = logging.getLogger(__name__)
 
@@ -97,6 +98,7 @@ class HybridFieldDetectionProvider:
         self,
         local_provider: FieldDetectionProvider | None = None,
         azure_provider: FieldDetectionProvider | None = None,
+        som_engine: SetOfMarkGroundingEngine | None = None,
     ) -> None:
         if local_provider is None:
             from app.field_detection.providers.local import LocalFieldDetectionProvider
@@ -107,6 +109,9 @@ class HybridFieldDetectionProvider:
         # escalation is actually going to happen, so a deployment that never
         # escalates never imports or constructs the Azure client.
         self._azure = azure_provider
+        self._som_engine = (
+            som_engine if som_engine is not None else SetOfMarkGroundingEngine()
+        )
         self.last_decision: HybridDecision | None = None
 
     # -- Azure availability -------------------------------------------------
@@ -148,6 +153,32 @@ class HybridFieldDetectionProvider:
         # 0.83 and were never escalated. See coverage.py.
         local_coverage = measure_coverage(document, local_result.fields)
         page_count = document.page_count
+
+        # Before escalating to paid Azure Document Intelligence, when local
+        # quality or coverage has a gap, run the Set-of-Mark (SoM) grounding
+        # refinement pass to recover unclaimed anchors and re-score.
+        if (
+            local_quality.score < settings.HYBRID_LOCAL_QUALITY_THRESHOLD
+            or self._coverage_gap(local_coverage) is not None
+        ) and page_count <= settings.HYBRID_SOM_MAX_PAGES:
+            som_result = self._som_engine.refine(document, local_result)
+            if som_result.fields != local_result.fields:
+                som_quality = score_extraction(som_result.fields)
+                som_coverage = measure_coverage(document, som_result.fields)
+                coverage_improved = (
+                    som_coverage.label_coverage > local_coverage.label_coverage
+                    or som_coverage.mark_coverage > local_coverage.mark_coverage
+                    or som_coverage.page_coverage > local_coverage.page_coverage
+                    or len(som_result.fields) > len(local_result.fields)
+                )
+                if som_quality.score > local_quality.score or (
+                    som_quality.score >= settings.HYBRID_LOCAL_QUALITY_THRESHOLD
+                    and coverage_improved
+                ):
+                    local_result = som_result
+                    local_quality = som_quality
+                    local_coverage = som_coverage
+                    local_duration = time.monotonic() - started
 
         blocked = self._escalation_blocked(local_quality, local_coverage, page_count)
         if blocked is not None:

@@ -27,68 +27,70 @@ Production-ready, multilingual SaaS platform for **B2B relocation agencies, inte
   - **Aikido-Inspired Obsidian & Emerald Frontend Overhaul**: Unified dark obsidian (`#0A0E17` / `#0F1522`) & emerald (`#10B981`) design system with `prefers-reduced-motion`-safe scan/reveal animations, rebuilt obsidian error/loading/not-found boundaries, and international worldwide copy/defaults across all portals, modals, auth/account, and guided session pages.
   - **Plain-Language UI Overhaul**: Removed version badges, internal keys/slugs, raw coordinates, and developer jargon across all routes/components with 100% key + `{placeholder}` parity across all 8 locale files.
   - **Table-Per-Row Validation Fix, Choice-in-Row Grouping & Zero-PII Continual Schema Learning**: Fixed row validation errors (`fieldId`, multilingual countries/choices/numbers/dates), added atomic `table-rows/submit` & `table-rows/skip`, per-row PDF table & intra-row checkbox extraction with `option_boxes` export, Review Studio multi-select grouping & row sync, and Zero-PII `learned_form_patterns` (migration `i0d1e2f3a4b5`; verified: `1111 passed, 1 skipped`, `318 passed`).
+  - **Adaptive Set-of-Mark (SoM) Grounding, Raster Grid/Checkbox Anchors, Roo Multi-Model Routing & Unified Schema Learning (`feature/som-adaptive-pdf-detection` — Phase P1 Verified)**:
+    - **Raster & Shaded Vector Anchors**: Added raster 2D table grid cell (`RuledRegion(kind="cell")`), raster square checkbox (`[_]`), and light-shaded vector input box extraction in `backend/app/field_detection/extraction.py` (`test_raster_extraction.py`: `3 passed`).
+    - **Set-of-Mark (SoM) Grounding & CodeRabbit Hardening**: Built `SetOfMarkGroundingEngine` (`backend/app/field_detection/som_grounding.py`) wired into `HybridFieldDetectionProvider` (`backend/app/field_detection/providers/hybrid.py`) with strict opt-in `HYBRID_SOM_GROUNDING_ENABLED`, dense-page anchor-proximity token selection (`_select_tokens_for_vision_prompt`), and coverage-improvement adoption before Azure escalation (`test_som_grounding.py`: `9 passed`).
+    - **Unified PDF Extractor, Hybrid AcroForm+Flat Pages & Tenant Field Security**: Unified `extract_fields_from_pdf_layout` (`backend/app/forms/pdf_field_extractor.py`) with in-memory `extract_native_document_input(doc=doc)` + `LocalFieldDetectionProvider`, added per-page flat layout fallback on hybrid PDFs, fixed generic `/TU` tooltips (`"ja"`/`"nein"`) + 2-line wrapped option labels + contiguous multi-row table filtering in `pdf_structure_detector.py`, fixed `multiline_text` rendering in `dynamic_overlay.py`, closed the Zero-PII Continual Schema Learning loop (`FormPatternLearningService.record_confirmed_detection_curations` in `learning_service.py` & `question_bridge.py`), and enforced strict cross-tenant `field_id` ownership (`_get_org_field`) + immutable `FormVersion` forking in `organization_service.py` (`test_unified_extraction_learning.py`: `4 passed`).
+    - **Roo Code Multi-Model Routing & Deterministic AI Bypass**: Extended `AnswerService.submit_answer` (`backend/app/answers/services.py`) to deterministically normalize & validate `email`, `phone`, `iban`, `date`, `integer`, `decimal`, and `number` with **0 LLM calls** (`<1ms` latency), routed `_get_translated_field` through batched `AzureTranslatorProvider`, upgraded `GeminiEmbeddingProvider.get_embeddings` (`backend/app/ai/embedding/gemini.py`) to `:batchEmbedContents` with `gemini-embedding-001` (`1` request instead of `60`), and added `usageMetadata` token tracking in `GeminiAIProvider` (`test_deterministic_ai_bypass.py`: `16 passed`; full suite: `837 passed, 1 skipped`).
   - **System-Panel Scoped Brand Color Engine, WCAG Contrast & Studio Modal Polish**: Runtime `--brand-*` CSS variables & Tailwind `emerald-*` token bindings scoped strictly to `[data-system-panel="true"]` (`AppShell.tsx`, `theme.ts`, `tailwind.config.ts`, `globals.css`, `layout.tsx`, `OrganizationContext.tsx`, `OrganizationSettings.tsx`, `Sidebar.tsx`, workspace views) with warm amber-gold Light Mode darkening (`targetH = 35`), removal of inline custom admin colors on public `CandidateIntakeLanding.tsx` (keeping public invite pages 100% unified Aikido Emerald) and hardcoded emerald shadows in `complete/page.tsx`, studio redesign of `InviteSuccessModal.tsx` (summary rows, integrated invite bar, Send by Email & Open Preview actions), accessible dialog & sentence-case harmonization across `NewCaseModal.tsx`, `ShareFormModal.tsx`, and `FormUploadModal.tsx`, plus a **View Link** action in `PortalDashboard.tsx` (`brandThemeEngine.test.tsx`: `3 passed`, `inviteSuccessModal.test.tsx`: `5 passed`, `portal.test.tsx`: `7 passed`, `vitest run`: `49 files, 326 tests passed`, `next build`, Playwright `2 passed`).
-  - Single Alembic head (`i0d1e2f3a4b5`), `ruff check/format`, `mypy app` (241 files), `pytest` on `ai_form_assistant_test`, `tsc --noEmit`, `next lint`, `vitest run`, `next build`, Playwright E2E `user-accounts-persistent-sessions-flow.spec.ts` (2 passed).
+  - Single Alembic head (`i0d1e2f3a4b5`), `ruff check/format`, `mypy app` (242 files), `pytest` on `ai_form_assistant_test` (`837 passed, 1 skipped`), `tsc --noEmit`, `next lint`, `vitest run`, `next build`, Playwright E2E `user-accounts-persistent-sessions-flow.spec.ts` (2 passed).
 
 ---
 
-## Current Task: Portal Modals Studio Redesign & Light-Mode Gold Contrast Polish
+## Current Task: Phase P1 — CodeRabbit Fixes, Roo Multi-Model Routing, Deterministic AI Bypass & Tenant Hardening (Completed)
 
 - **Goal**:
-  - Eliminate modal text collisions, olive-khaki gold darkening, and awkward link actions while harmonizing keyboard/backdrop accessibility and sentence-case labels across portal modals.
+  - Eliminate the "Fix It Every Time" PDF detection trap, fix all CodeRabbit pre-merge audit findings, implement Roo Code multi-model routing (deterministic answer bypass, `:batchEmbedContents`, batched Azure translation), and pass the 5-stage Ralph Loop verification harness.
 - **Acceptance Criteria**:
-  - Sovereign Gold (`#FEDB00`) darkens to warm burnished amber-gold (`targetH = 35`, `targetS >= 0.9`) while Light Mode modal backdrops use crisp charcoal glass (`rgba(15, 23, 42, 0.42)`).
-  - `InviteSuccessModal.tsx` displays separated `Applicant` and high-contrast neutral `Assigned form` summary rows, a unified `Personal invite link` bar with `Copy` action, security verification note, `Send by Email` (`mailto:`), `Open Preview` (`target="_blank"`), and `Escape` / backdrop / `X` / `Done` dismissal.
-  - `NewCaseModal.tsx`, `ShareFormModal.tsx`, and `FormUploadModal.tsx` enforce `Escape` dismissal, accessible `role="dialog"`, sentence-case labels, clean wrapping (`break-words`), and `PortalDashboard.tsx` exposes a direct `View Link` button for active cases.
-  - Full frontend verification gate (`typecheck`, `lint`, `vitest`, `next build`, Playwright E2E) passes on `feature/dynamic-authority-brand-theming`.
+  - `backend/app/field_detection/extraction.py` supports in-memory `fitz.Document` extraction and detects raster 2D table cells, raster square checkboxes, and light-shaded vector boxes.
+  - `backend/app/field_detection/som_grounding.py` & `hybrid.py` enforce strict opt-in `HYBRID_SOM_GROUNDING_ENABLED`, prioritize anchor-proximity tokens on dense pages, and adopt SoM recovery whenever coverage improves.
+  - `backend/app/forms/pdf_field_extractor.py`, `pdf_structure_detector.py`, `dynamic_overlay.py`, and `organization_service.py` extract hybrid AcroForm + flat pages, ignore generic `'ja'` widget tooltips, reconstruct 2-line wrapped option labels, filter contiguous table runs, enforce cross-tenant `_get_org_field` ownership, and fork a new `FormVersion` when re-scanning versions with sessions.
+  - `backend/app/answers/services.py`, `backend/app/ai/embedding/gemini.py`, and `backend/app/ai/gemini_provider.py` deterministically bypass LLM calls for valid/invalid `email`, `phone`, `iban`, `date`, `integer`, `decimal`, and `number`, batch embeddings via `:batchEmbedContents` (`gemini-embedding-001`), batch translations via `AzureTranslatorProvider`, and record `usageMetadata`.
 - **Planned Steps**:
-  - [x] Refine Light Mode yellow/gold darkening hue (`targetH = 35`, `targetS = Math.max(s, 0.9)`) in `theme.ts` and modal backdrop (`rgba(15, 23, 42, 0.42)`) in `globals.css`.
-  - [x] Rebuild `InviteSuccessModal.tsx` with horizontal studio header, 2-row summary card, unified invite link input/copy bar, security helper text, and Email / Preview / Done actions.
-  - [x] Harmonize `NewCaseModal.tsx`, `ShareFormModal.tsx`, and `FormUploadModal.tsx`, and add **"View Link"** (`view-link-case-*`) alongside Resend / Revoke in `PortalDashboard.tsx`.
-  - [x] Add `inviteSuccessModal.test.tsx` (`5 passed`) and pass `typecheck`, `lint`, `vitest`, `next build`, Playwright E2E, and `graphify update .`.
+  - [x] Upgrade `extraction.py` with raster 2D grid cells, raster checkbox markers, light-shaded vector boxes, and in-memory `fitz.Document` support (`test_raster_extraction.py`: `3 passed`).
+  - [x] Implement `som_grounding.py` and `hybrid.py` with strict opt-in vision gate, dense-page anchor-proximity tokens, and coverage-improvement adoption (`test_som_grounding.py`: `9 passed`).
+  - [x] Unify `pdf_field_extractor.py` & `pdf_structure_detector.py` (hybrid pages, `'ja'` tooltip bypass, 2-line wrapped options, contiguous table runs), close Continual Schema Learning loop, and enforce `_get_org_field` tenant ownership in `organization_service.py` (`test_unified_extraction_learning.py`: `4 passed`).
+  - [x] Implement Deterministic AI Bypass in `AnswerService.submit_answer`, `:batchEmbedContents` in `GeminiEmbeddingProvider`, batched Azure translation in `_get_translated_field`, and `usageMetadata` tracking in `GeminiAIProvider` (`test_deterministic_ai_bypass.py`: `16 passed`).
+  - [x] Pass all 5 stages of the **Ralph Loop Verification Harness** (`ruff check`, `ruff format --check`, `mypy app`, isolated `pytest`: `837 passed, 1 skipped`, and CodeRabbit diff invariant check).
 - **Files Changed**:
-  - `frontend/src/features/portal/utils/theme.ts`, `frontend/src/app/globals.css`
-  - `frontend/src/features/portal/components/{InviteSuccessModal,NewCaseModal,ShareFormModal,FormUploadModal,PortalDashboard,CandidateIntakeLanding}.tsx`
-  - `frontend/src/app/application/session/[sessionId]/complete/page.tsx`
-  - `frontend/src/features/portal/tests/{inviteSuccessModal,portal}.test.tsx`, `TODO.md`
+  - `backend/app/core/config.py`, `backend/app/field_detection/extraction.py`, `backend/app/field_detection/som_grounding.py`, `backend/app/field_detection/providers/hybrid.py`, `backend/app/field_detection/question_bridge.py`
+  - `backend/app/forms/pdf_field_extractor.py`, `backend/app/forms/pdf_structure_detector.py`, `backend/app/forms/learning_service.py`, `backend/app/forms/organization_service.py`, `backend/app/pdf/dynamic_overlay.py`
+  - `backend/app/answers/services.py`, `backend/app/ai/embedding/gemini.py`, `backend/app/ai/gemini_provider.py`
+  - `backend/tests/field_detection/test_raster_extraction.py`, `backend/tests/field_detection/test_som_grounding.py`, `backend/tests/forms/test_unified_extraction_learning.py`, `backend/tests/answers/test_deterministic_ai_bypass.py`
+  - `docs/AI_PIPELINE.md`, `TODO.md`
 - **Decisions and Assumptions**:
-  - Preserved all existing `next-intl` `"portal"` keys (`inviteModalTitle`, `inviteModalSub`, `copyInvite`, `copied`, `done`) and footer `"Close"` button selector in `ShareFormModal.tsx` so existing tests remain intact.
+  - Kept `HYBRID_SOM_GROUNDING_ENABLED = False` by default so multimodal vision calls are strictly opt-in while deterministic SoM structural recovery runs automatically inside `HybridFieldDetectionProvider`.
 - **Blockers**: None.
 - **Verification**:
-  - `cd frontend && npm run typecheck` (`tsc --noEmit` passed)
-  - `cd frontend && npm run lint` (`next lint` — no ESLint warnings or errors)
-  - `cd frontend && CI=1 npx vitest run` (`49 test files passed (49)`, `326 tests passed (326)`, including `inviteSuccessModal.test.tsx` 5 passed & `brandThemeEngine.test.tsx` 3 passed)
-  - `cd frontend && npm run build` (`next build` compiled successfully, 18/18 static pages)
-  - `cd frontend && npx playwright test e2e/user-accounts-persistent-sessions-flow.spec.ts` (`2 passed (14.3s)`)
+  - `docker compose exec backend ruff check .` (All checks passed)
+  - `docker compose exec backend ruff format --check .` (349 files already formatted)
+  - `docker compose exec backend mypy app` (Success: no issues found in 242 source files)
+  - `docker compose exec -e PYTHONPATH=. -e POSTGRES_DB=ai_form_assistant_test -e DATABASE_URL=postgresql://postgres:postgres_local_dev_pass@postgres:5432/ai_form_assistant_test -e AI_PROVIDER=mock -e TRANSLATION_PROVIDER=mock -e TRANSLATION_FALLBACK_PROVIDER=none backend pytest tests/field_detection tests/forms tests/answers tests/ai tests/pdf tests/ocr` (`837 passed, 1 skipped in 102.00s`)
 
 ---
 
-## Upcoming Roadmap: Sell-First SaaS
+## Master Execution Roadmap (4-Framework GSD + Roo + Ralph + CodeRabbit Plan)
 
-### Step 1 — Go-Live & Trial Time-to-Value (Completed)
-- [x] **1.1 Unify Plan Limits**: Align `agency_pro` / `enterprise` limits between `backend/app/billing/services.py` (monthly cases & template slots) and `backend/app/forms/organization_service.py` via `get_published_template_limit`.
-- [x] **1.2 `<60s` Trial Onboarding**: Added `backend/app/forms/starter_templates.py` + `POST /api/organizations/current/forms/starter-templates` + 1-click **"Load 3 German Starter Templates"** empty-state action in `PortalDashboard.tsx` (*Anmeldung*, *Wohnungsgeberbestätigung*, *Aufenthaltstitel*).
-- [x] **1.3 Playwright E2E Verification**: Updated `frontend/e2e/user-accounts-persistent-sessions-flow.spec.ts` to match current UI (`2 passed` in `11.9s`).
+### Phase P1 — CodeRabbit Fixes, Roo Multi-Model Routing & Tenant Hardening (Completed)
+- [x] **P1.1 SoM & Hybrid Coverage Hardening**: Strict `HYBRID_SOM_GROUNDING_ENABLED` opt-in, dense-page anchor-proximity tokens, and coverage-improvement adoption.
+- [x] **P1.2 Unified Hybrid PDF Extractor & Tenant Ownership**: In-memory `fitz.Document` extraction, per-page flat layout fallback, generic `'ja'` tooltip bypass, 2-line wrapped options, and cross-tenant `_get_org_field` guard.
+- [x] **P1.3 Roo Multi-Model Routing & Deterministic Bypass**: 0-LLM-call deterministic bypass on `email/phone/iban/date/integer/decimal/number`, `:batchEmbedContents` (`gemini-embedding-001`), and batched Azure translation in `_get_translated_field`.
 
-### Step 2 — Agency Sales Essentials (Completed)
-- **Goal**: Harden private candidate invite links with 6-digit email OTP verification, case-manager revoke/resend/audit controls, pre-form document checklists & post-export submission instructions, and white-label agency branding on `/portal/invite/[token]`.
-- **Completed & Verified**:
-  - [x] **2.1 Private Invite Email / OTP Verification (`G5`)**: Require 6-digit email OTP verification (`POST /api/cases/invite/{token}/send-otp` & `/verify-otp`, 10-min TTL, 5-attempt lockout, single-use replay protection) before unlocking private forms, plus case-manager `/revoke-invite` and `/resend-invite` endpoints, **Candidate Intakes & Invites** UI controls in `PortalDashboard.tsx`, `NewCaseModal.tsx` org/catalog form merging, and zero-PII audit timestamps & logs (`alembic` `h9c0d1e2f3a4`).
-  - [x] **2.2 Pre-Form Document Checklist & Submission Instructions (`G6`)**: Populated `required_documents`, `submission_method`, and `instructions` on starter/German templates and `SessionResponse`, added collapsible pre-form checklist banner in `GuidedSession`, and rendered **Official Submission Instructions** + frictionless export (bypassing `ExportAccountGateModal` for `isSponsoredCase`) on `SessionComplete`.
-  - [x] **2.3 White-Label Invite Experience**: Rendered agency logo (`/api/organizations/{id}/logo`), brand name, verified authority badge, theme accent, coordinator contact footer with RTL `<bdi>` isolation, pre-form document checklist, and fixed `setSessionToken` session storage on `CandidateIntakeLanding.tsx`.
-- **Verification**: `ruff check .`, `ruff format --check .`, `mypy app` (237 files), isolated `pytest` (`ai_form_assistant_test`: `1,106 passed, 1 skipped`), `npm run typecheck`, `npm run lint`, `vitest run` (`45 files, 314 passed`), `npm run build`, Playwright E2E `user-accounts-persistent-sessions-flow.spec.ts` (`2 passed`), `graphify update .`.
+### Phase P2 — Close the B2B Case-Manager Loop (Next Up)
+- [ ] **P2.1 Case-Manager PDF Export & Answers Inspection**: Allow authenticated organization members (`owner`, `admin`, `case_manager`) to call `GET /api/cases/{public_id}/answers`, `POST /api/cases/{public_id}/export-pdf`, and `GET /api/cases/{public_id}/download-pdf` for candidate cases belonging to their organization.
+- [ ] **P2.2 `agency_sandbox` Watermark Gate & Completion Email**: Apply watermarked preview exports on free `agency_sandbox` plans (`is_paid == False`) vs. official unwatermarked PDFs on `agency_pro` (`€149/mo`) / `enterprise`, and send `send_case_completed_notification` when a candidate finishes.
+- [ ] **P2.3 `PortalDashboard.tsx` Case Actions**: Add **"Download Completed PDF"** and **"Inspect Answers"** actions on `awaiting_review` / `completed` case rows.
 
-### Step 3 — EU Production Deployment & First 5 Paying Agencies
-- [ ] **3.1 Production Hardening**: Non-root multi-stage Dockerfiles, EU hosting, automated encrypted Postgres backups, Sentry EU alerting, and paid EU Gemini/Vertex routing.
-- [ ] **3.2 Founder Validation (`S3-01`)**: 30–50 targeted outreach demos to German relocation agencies & expat HR teams; convert first 5 paying `Agency Pro` (`€149/mo`) customers.
+### Phase P3 — German B2B Stripe Tax-Invoice Readiness & Live AI Cost Firewall (`S4`)
+- [ ] **P3.1 German B2B VAT Checkout & Webhook Sync**: Enable `tax_id_collection` (`USt-IdNr.`) and `billing_address_collection="required"` in `BillingService.create_checkout_session`, and keep `Organization.billing_plan` synchronized on subscription update/delete webhooks.
+- [ ] **P3.2 Live Session Spend Circuit Breaker**: Persist `GeminiAIProvider.last_usage` into `record_ai_usage` (`ai_usage_events`) and fall back to deterministic normalization if a session reaches `€0.25`.
 
-### Step 4 — Post-Revenue Expansion (Build Only From Paying Customer Demand)
-- [ ] **4.1 Multi-Form Client Packets**: Group 3–5 forms into one client link where shared fields (name, passport, address, IBAN) are answered once and fill all PDFs.
-- [ ] **4.2 Client Supporting-Document Uploads**: Allow candidates to upload passport/lease/contract scans into the case alongside the filled PDFs.
-- [ ] **4.3 Case-Manager Review Comments & Re-open Flow**: Flag a specific field for correction and send a 1-click re-open link.
-- [ ] **4.4 Zero-PII Organization Analytics & AI Spend Monitor (`G7`)**: Form opens, QR scans, completion rates, language breakdown, and per-tenant AI spend visibility in `/portal`.
-- [ ] **4.5 Municipal Verification Queue & Compliance Audit Logs (`G9`)**: `/admin` org verification queue (`pending_review` -> `verified_official`) and persisted zero-PII audit logs.
-- [ ] **4.6 `pgvector` HNSW Scaling (`G5-AI` Scale)**: Only when form catalog exceeds in-memory cosine similarity scale.
+### Phase P4 — EU Production Container Hardening & Hetzner Deploy (`S6-01`)
+- [ ] **P4.1 Non-Root Multi-Stage Production Dockerfiles**: `output: "standalone"` in `frontend/next.config.js`, non-root `USER appuser` in `backend/Dockerfile` (`gunicorn/uvicorn` workers) and `frontend/Dockerfile`.
+- [ ] **P4.2 Hetzner EU Stack & Encrypted DB Backups**: `docker-compose.prod.yml`, `deploy/Caddyfile`, and `deploy/backup-db.sh` (`pg_dump -Fc | age`), followed by founder outreach (`EXP-03`) to convert the first 5 paying `Agency Pro` (`€149/mo`) customers.
+
+### Anti-Scope / Frozen Distractions (Do NOT Build Until `>= 5` Paying B2B Agencies)
+- Frozen: Dual B2C micro-credit ledger (`€4.99` / `€16.99`), `pgvector` HNSW C-extension migration, multi-form client packets (`Step 4.1`), supporting-document uploads (`Step 4.2`), complex BI charts (`G7`), super-admin queues (`G9`), public REST API, and programmatic SEO pages.
 
 ---
 

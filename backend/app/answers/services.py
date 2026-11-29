@@ -1,4 +1,5 @@
 import logging
+import re
 from datetime import UTC, datetime
 from typing import Any
 
@@ -100,6 +101,42 @@ def _source_label(field: FormField) -> str:
 # reliably, and — for a dynamically detected field with no other AI-visible
 # description of its options — could not answer at all.
 _DETERMINISTIC_CHOICE_TYPES = ("single_choice", "multiple_choice", "choice")
+_DETERMINISTIC_BYPASS_TYPES = (
+    "email",
+    "phone",
+    "iban",
+    "date",
+    "integer",
+    "decimal",
+    "number",
+)
+_STRICT_FORMAT_BYPASS_TYPES = ("email", "phone", "iban")
+_IBAN_CLEAN_RE = re.compile(r"[\s\-]+")
+_IBAN_FORMAT_RE = re.compile(r"^[A-Z]{2}\d{2}[A-Z0-9]{11,30}$")
+_NATURAL_LANGUAGE_WORD_RE = re.compile(
+    r"[A-Za-z\u00C0-\u024F\u0400-\u04FF\u0600-\u06FF]{2,}"
+)
+
+
+def _normalize_iban_value(raw_iban: str) -> str:
+    return _IBAN_CLEAN_RE.sub("", raw_iban.strip().upper())
+
+
+def _is_valid_iban_value(raw_iban: str) -> bool:
+    compact = _normalize_iban_value(raw_iban)
+    if not _IBAN_FORMAT_RE.match(compact):
+        return False
+    rearranged = compact[4:] + compact[:4]
+    digits = "".join(str(ord(ch) - 55) if "A" <= ch <= "Z" else ch for ch in rearranged)
+    try:
+        return int(digits) % 97 == 1
+    except ValueError:
+        return False
+
+
+def _contains_natural_language_words(text: str) -> bool:
+    return bool(_NATURAL_LANGUAGE_WORD_RE.search(text))
+
 
 # Why an answered value cannot be accepted, by field type. A stable code the
 # frontend can translate — never a sentence, and never the value itself.
@@ -230,6 +267,62 @@ class AnswerService:
                 "placeholder": t.placeholder,
             }
 
+        use_azure_batch = (
+            settings.TRANSLATION_PROVIDER == "azure"
+            and bool(settings.AZURE_TRANSLATOR_ENABLED)
+            and bool(settings.AZURE_TRANSLATOR_API_KEY)
+        )
+        batch_map: dict[str, str] = {}
+        if use_azure_batch and user_lang != source_lang:
+            texts_to_translate: list[str] = []
+            source_static = static_translations.get(source_lang) or next(
+                (s for s in static_translations.values() if s and s.get("label")),
+                None,
+            )
+            missing_label_text = (
+                str(source_static["label"])
+                if (
+                    user_lang not in static_translations
+                    and source_static
+                    and source_static.get("label")
+                )
+                else None
+            )
+            if missing_label_text:
+                texts_to_translate.append(missing_label_text)
+
+            if field.options:
+                for opt in field.options:
+                    opt_trans = {ot.language: ot for ot in opt.translations}
+                    if user_lang in opt_trans:
+                        continue
+                    source_ot = opt_trans.get(source_lang) or (
+                        opt.translations[0] if opt.translations else None
+                    )
+                    if source_ot and source_ot.label:
+                        texts_to_translate.append(source_ot.label)
+
+            if texts_to_translate:
+                translation_provider = build_translation_provider(
+                    settings.TRANSLATION_PROVIDER, self.ai_provider
+                )
+                fallback_provider = build_fallback_translation_provider(
+                    settings.TRANSLATION_FALLBACK_PROVIDER, self.ai_provider
+                )
+                batch_map = await translate_texts(
+                    texts_to_translate,
+                    target_language=user_lang,
+                    provider=translation_provider,
+                    fallback_provider=fallback_provider,
+                    source_language=source_lang,
+                )
+                if missing_label_text and source_static is not None:
+                    static_translations[user_lang] = {
+                        "label": batch_map.get(missing_label_text, missing_label_text),
+                        "help_text": source_static.get("help_text"),
+                        "placeholder": source_static.get("placeholder"),
+                    }
+
         resolved = await self.resolver.resolve_question(
             question_key=field.question_key,
             field_type=field.field_type,
@@ -264,12 +357,17 @@ class AnswerService:
                     opt.translations[0] if opt.translations else None
                 )
                 if source_ot and source_ot.label:
-                    translation = await translate_text(
-                        self.ai_provider, source_ot.label, source_lang, user_lang
-                    )
-                    translated_options.append(
-                        {"value": opt.value, "label": translation.translated_text}
-                    )
+                    if use_azure_batch and source_ot.label in batch_map:
+                        translated_options.append(
+                            {"value": opt.value, "label": batch_map[source_ot.label]}
+                        )
+                    else:
+                        translation = await translate_text(
+                            self.ai_provider, source_ot.label, source_lang, user_lang
+                        )
+                        translated_options.append(
+                            {"value": opt.value, "label": translation.translated_text}
+                        )
                 else:
                     translated_options.append({"value": opt.value, "label": opt.value})
 
@@ -954,6 +1052,68 @@ class AnswerService:
             self.repo.save_answer(answer)
             return answer
 
+        if field.field_type in _DETERMINISTIC_BYPASS_TYPES:
+            valid_options = field.options
+            det_norm = normalize_value(field.field_type, original_answer)
+            det_valid, _det_err = validate_value(
+                field.field_type,
+                det_norm,
+                field.required,
+                field.configuration,
+                valid_options,
+            )
+            if field.field_type == "iban":
+                det_norm = _normalize_iban_value(original_answer)
+                det_valid = _is_valid_iban_value(original_answer)
+                _det_err = None if det_valid else "Invalid IBAN format or checksum."
+            elif field.field_type == "phone" and det_valid:
+                if re.search(r"[A-Za-z]", original_answer) or (
+                    sum(c.isdigit() for c in str(det_norm)) < 5
+                ):
+                    det_valid = False
+                    _det_err = "Invalid phone number format."
+
+            if det_valid and det_norm is not None:
+                answer.normalized_value = det_norm
+                answer.output_value = str(det_norm)
+                answer.validation_status = "valid"
+                answer.status = "awaiting_confirmation"
+                answer.translation_status = "not_required"
+                answer.requires_clarification = False
+                answer.requires_confirmation = True  # type: ignore[attr-defined]
+                self.repo.save_answer(answer)
+                return answer
+
+            if field.field_type in _STRICT_FORMAT_BYPASS_TYPES:
+                answer.normalized_value = det_norm
+                answer.output_value = None
+                answer.validation_status = "invalid"
+                answer.status = "needs_clarification"
+                answer.translation_status = "not_required"
+                answer.requires_clarification = False
+                answer.clarification_question = (  # type: ignore[attr-defined]
+                    self._build_validation_clarification_message(
+                        field, _det_err, session.user_language
+                    )
+                )
+                self.repo.save_answer(answer)
+                return answer
+
+            if not _contains_natural_language_words(original_answer):
+                answer.normalized_value = det_norm
+                answer.output_value = None
+                answer.validation_status = "invalid"
+                answer.status = "draft"
+                answer.translation_status = "not_required"
+                answer.requires_clarification = False
+                answer.clarification_question = (  # type: ignore[attr-defined]
+                    self._build_validation_clarification_message(
+                        field, _det_err, session.user_language
+                    )
+                )
+                self.repo.save_answer(answer)
+                return answer
+
         # Call AIProvider (with deterministic shortcut for known multilingual countries)
         try:
             det_country = (
@@ -1373,6 +1533,27 @@ class AnswerService:
             answer.output_value = None
             answer.validation_status = "invalid"
             answer.status = "draft"
+
+    def _build_validation_clarification_message(
+        self,
+        field: FormField,
+        error_detail: str | None = None,
+        user_language: str = "en",
+    ) -> str:
+        """Builds a deterministic clarification message when format/checksum validation fails."""
+        messages_by_type: dict[str, str] = {
+            "email": "Please enter a valid email address (for example, name@example.com).",
+            "phone": "Please enter a valid phone number using digits and optional country prefix (+49 ...).",
+            "iban": "Please enter a valid IBAN with a valid checksum (for example, DE89370400440532013000).",
+            "date": "Please enter a valid date (YYYY-MM-DD or DD.MM.YYYY).",
+            "integer": "Please enter a valid whole number.",
+            "decimal": "Please enter a valid decimal number.",
+            "number": "Please enter a valid number.",
+        }
+        return messages_by_type.get(
+            field.field_type,
+            error_detail or "Please check the format of your answer and try again.",
+        )
 
     def submit_clarification(
         self,

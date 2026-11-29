@@ -19,6 +19,7 @@ from app.forms.models import FormField, FormVersion
 
 if TYPE_CHECKING:
     from app.ai.embedding.protocol import EmbeddingProvider
+    from app.field_detection.models import FieldDetectionResult
 
 logger = logging.getLogger(__name__)
 
@@ -513,6 +514,185 @@ class FormPatternLearningService:
 
         return recorded
 
+    def record_confirmed_detection_curations(
+        self,
+        detection_result: FieldDetectionResult,
+        source_language: str = "de",
+        translations_by_language: dict[str, dict[str, str]] | None = None,
+    ) -> int:
+        """Record global Zero-PII LearnedFormPattern rows from dynamic field detection curations.
+
+        Captures fields where `review_status == "edited"` or confirmed choice groups
+        with >= 2 options (`scope="global"`).
+        """
+        from app.field_detection.requiredness import (
+            detect_requiredness,
+            strip_requiredness_markers,
+        )
+        from app.forms.pdf_field_extractor import infer_field_metadata
+
+        type_map: dict[str, str] = {
+            "text": "string",
+            "string": "string",
+            "multiline_text": "multiline_text",
+            "date": "date",
+            "email": "email",
+            "phone": "phone",
+            "address": "address",
+            "number": "integer",
+            "integer": "integer",
+            "currency": "money",
+            "money": "money",
+            "country": "country",
+            "iban": "iban",
+            "checkbox": "boolean",
+            "boolean": "boolean",
+            "radio": "single_choice",
+            "select": "single_choice",
+            "choice": "single_choice",
+            "single_choice": "single_choice",
+            "multiple_choice": "multiple_choice",
+            "signature": "signature",
+        }
+
+        recorded = 0
+        for df in detection_result.fields or []:
+            raw_opts = sorted(
+                df.options or [],
+                key=lambda item: getattr(item, "position", 0),
+            )
+            is_edited = df.review_status == "edited"
+            is_confirmed_choice = (
+                df.review_status in ("confirmed", "edited") and len(raw_opts) >= 2
+            )
+            if not (is_edited or is_confirmed_choice):
+                continue
+
+            stripped_lbl = (
+                strip_requiredness_markers(df.label or "").rstrip(" :：").strip()
+            )
+            clean_label = sanitize_structural_text(stripped_lbl)
+            if not clean_label:
+                continue
+
+            _lbl, inferred_ftype, inferred_qkey, _inferred_req = infer_field_metadata(
+                clean_label, df.field_type or "text"
+            )
+            if not inferred_qkey and df.normalized_name:
+                inferred_qkey = infer_field_metadata(
+                    df.normalized_name, df.field_type or "text"
+                )[2]
+
+            raw_ftype = (df.field_type or "text").strip().lower()
+            if raw_ftype in ("radio", "select", "choice", "single_choice") or (
+                len(raw_opts) >= 2
+                and raw_ftype != "multiple_choice"
+                and not getattr(df, "multiple", False)
+            ):
+                canonical_ftype = "single_choice"
+            elif raw_ftype == "multiple_choice" or (
+                len(raw_opts) >= 2 and getattr(df, "multiple", False)
+            ):
+                canonical_ftype = "multiple_choice"
+            elif raw_ftype in ("text", "string", "unknown", ""):
+                canonical_ftype = (
+                    inferred_ftype
+                    if inferred_ftype not in ("string", "choice")
+                    else "string"
+                )
+            else:
+                canonical_ftype = type_map.get(raw_ftype, raw_ftype)
+
+            explicit_qkey = getattr(df, "question_key", None)
+            canonical_qkey = explicit_qkey or inferred_qkey
+
+            if df.required is True:
+                canonical_req = "required"
+            elif df.required is False:
+                canonical_req = "optional"
+            else:
+                canonical_req = detect_requiredness(df.label or "").state
+
+            options_json: list[dict[str, Any]] | None = None
+            option_vals: list[str] = []
+            if raw_opts:
+                built_opts: list[dict[str, Any]] = []
+                for opt in raw_opts:
+                    val = sanitize_structural_text(opt.value, max_len=120)
+                    if not val:
+                        continue
+                    option_vals.append(val)
+                    opt_tr: dict[str, str] = {source_language: val}
+                    if is_edited and translations_by_language:
+                        for lang_code, lang_map in translations_by_language.items():
+                            if lang_code != source_language and isinstance(
+                                lang_map, dict
+                            ):
+                                tr_val = sanitize_structural_text(
+                                    lang_map.get(opt.value) or lang_map.get(val),
+                                    max_len=160,
+                                )
+                                if tr_val:
+                                    opt_tr[lang_code] = tr_val
+                    built_opts.append({"value": val, "translations": opt_tr})
+                if built_opts:
+                    options_json = built_opts
+
+            translations_json: dict[str, dict[str, Any]] = {
+                source_language: {"label": clean_label}
+            }
+            if is_edited and translations_by_language:
+                for lang_code, lang_map in translations_by_language.items():
+                    if lang_code != source_language and isinstance(lang_map, dict):
+                        tr_lbl = sanitize_structural_text(
+                            lang_map.get(clean_label)
+                            or lang_map.get(stripped_lbl)
+                            or lang_map.get((df.label or "").strip())
+                        )
+                        if tr_lbl:
+                            translations_json[lang_code] = {"label": tr_lbl}
+
+            extra_tr = getattr(df, "translations_json", None)
+            if isinstance(extra_tr, dict):
+                for lang_code, tr_data in extra_tr.items():
+                    if isinstance(tr_data, dict) and tr_data.get("label"):
+                        tr_lbl = sanitize_structural_text(str(tr_data["label"]))
+                        if tr_lbl:
+                            translations_json[str(lang_code)] = {"label": tr_lbl}
+
+            is_choice_pattern = canonical_ftype in (
+                "single_choice",
+                "multiple_choice",
+                "choice",
+            ) and bool(options_json)
+            pattern_type = "choice_group" if is_choice_pattern else "field"
+            sig_hash, norm_sig, raw_tokens = build_signature(
+                clean_label,
+                extra_parts=option_vals if is_choice_pattern else None,
+            )
+
+            pat = self._upsert_pattern(
+                pattern_type=pattern_type,
+                signature_hash=sig_hash,
+                normalized_signature=norm_sig,
+                raw_header_tokens=raw_tokens,
+                source_language=source_language,
+                canonical_field_type=canonical_ftype,
+                canonical_question_key=canonical_qkey,
+                canonical_requiredness=canonical_req,
+                canonical_options_json=options_json,
+                table_structure_json=None,
+                translations_json=translations_json,
+                source_organization_id=None,
+                scope="global",
+            )
+            if pat is not None:
+                recorded += 1
+
+        if recorded:
+            self.db.flush()
+        return recorded
+
     def load_candidates(
         self,
         organization_id: str | None,
@@ -553,7 +733,15 @@ class FormPatternLearningService:
     ) -> float:
         if pat.signature_hash == sig_hash:
             return 1.0
-        jac = _jaccard(tokens, list(pat.raw_header_tokens or []))
+        base_norm = (pat.normalized_signature or "").split("||", 1)[0].strip()
+        query_norm = " ".join(tokens)
+        if base_norm and query_norm and base_norm == query_norm:
+            return 0.95
+        base_tokens = base_norm.split() if base_norm else []
+        jac = max(
+            _jaccard(tokens, list(pat.raw_header_tokens or [])),
+            _jaccard(tokens, base_tokens),
+        )
         if jac >= 0.72:
             return jac
         if query_emb and pat.embedding_json:

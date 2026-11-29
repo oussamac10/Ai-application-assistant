@@ -115,6 +115,28 @@ class OrganizationFormService:
 
         return template, latest_version
 
+    def _get_org_field(
+        self, org_id: str, template_id: str, field_id: str
+    ) -> tuple[FormTemplate, FormVersion, FormField]:
+        """Helper to fetch a form template, its latest version, and a field scoped to an organization."""
+        template, latest_version = self._get_form_template_and_version(
+            org_id, template_id
+        )
+        field = (
+            self.db.query(FormField)
+            .filter(
+                FormField.id == field_id,
+                FormField.form_version_id == latest_version.id,
+            )
+            .options(joinedload(FormField.translations), joinedload(FormField.options))
+            .first()
+        )
+        if not field:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Field not found."
+            )
+        return template, latest_version, field
+
     def list_organization_forms(self, user: User) -> list[OrganizationFormSummary]:
         org, _ = self._require_org_viewer(user)
 
@@ -312,18 +334,47 @@ class OrganizationFormService:
             organization_id=org.id,
         )
 
-        # Clear existing unverified fields so re-scanning replaces rather than duplicates with _2 suffixes
-        existing_fields = (
-            self.db.query(FormField)
-            .filter(FormField.form_version_id == latest_version.id)
-            .all()
+        # If this version already has sessions/answers or is published, create a new
+        # immutable FormVersion (Section 4.2 invariant) so existing sessions never break.
+        has_sessions = (
+            self.db.query(FormSession)
+            .filter(FormSession.form_version_id == latest_version.id)
+            .first()
+            is not None
         )
-        for ef in existing_fields:
-            self.db.delete(ef)
-        self.db.flush()
+        if has_sessions:
+            forked_status = (
+                "needs_review"
+                if latest_version.status == "needs_review"
+                else "published"
+            )
+            target_version = FormVersion(
+                form_template_id=template.id,
+                version_number=latest_version.version_number + 1,
+                status=forked_status,
+                source_language=src_lang,
+                supported_output_languages=latest_version.supported_output_languages
+                or [src_lang],
+                origin=latest_version.origin or "organization_template",
+                source_pdf_storage_path=latest_version.source_pdf_storage_path,
+                review_notes=latest_version.review_notes,
+                published_at=latest_version.published_at,
+            )
+            self.db.add(target_version)
+            self.db.flush()
+        else:
+            target_version = latest_version
+            existing_fields = (
+                self.db.query(FormField)
+                .filter(FormField.form_version_id == latest_version.id)
+                .all()
+            )
+            for ef in existing_fields:
+                self.db.delete(ef)
+            self.db.flush()
 
         self._insert_extracted_fields(
-            latest_version.id,
+            target_version.id,
             extracted_fields,
             src_lang,
         )
@@ -687,17 +738,9 @@ class OrganizationFormService:
         self, user: User, template_id: str, field_id: str, req: FieldUpdate
     ) -> FieldResponse:
         org, _ = self._require_org_editor(user)
-
-        field = (
-            self.db.query(FormField)
-            .filter(FormField.id == field_id)
-            .options(joinedload(FormField.translations), joinedload(FormField.options))
-            .first()
+        _template, field_version, field = self._get_org_field(
+            org.id, template_id, field_id
         )
-        if not field:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND, detail="Field not found."
-            )
 
         if req.key is not None and req.key.strip():
             new_key = slugify(req.key)
@@ -751,7 +794,6 @@ class OrganizationFormService:
                     )
                     self.db.add(new_t)
 
-        field_version = self.db.get(FormVersion, field.form_version_id)
         src_lang = (field_version.source_language if field_version else None) or "de"
         if req.options is not None:
             self._sync_field_options(field, req.options, src_lang)
@@ -805,25 +847,9 @@ class OrganizationFormService:
         self, user: User, template_id: str, req: FieldCreate
     ) -> FieldResponse:
         org, _ = self._require_org_editor(user)
-
-        template = (
-            self.db.query(FormTemplate).filter(FormTemplate.id == template_id).first()
+        _template, latest_version = self._get_form_template_and_version(
+            org.id, template_id
         )
-        if not template:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND, detail="Template not found."
-            )
-
-        latest_version = (
-            self.db.query(FormVersion)
-            .filter(FormVersion.form_template_id == template.id)
-            .order_by(FormVersion.version_number.desc())
-            .first()
-        )
-        if not latest_version:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND, detail="Version not found."
-            )
 
         if req.position is None:
             max_pos = (
@@ -924,13 +950,10 @@ class OrganizationFormService:
         )
 
     def delete_field(self, user: User, template_id: str, field_id: str) -> None:
-        self._require_org_editor(user)
-
-        field = self.db.query(FormField).filter(FormField.id == field_id).first()
-        if not field:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND, detail="Field not found."
-            )
+        org, _ = self._require_org_editor(user)
+        _template, _latest_version, field = self._get_org_field(
+            org.id, template_id, field_id
+        )
 
         self.db.delete(field)
         self.db.commit()
@@ -1020,12 +1043,25 @@ class OrganizationFormService:
     def reorder_fields(
         self, user: User, template_id: str, field_ids: list[str]
     ) -> list[str]:
-        self._require_org_editor(user)
+        org, _ = self._require_org_editor(user)
+        _template, latest_version = self._get_form_template_and_version(
+            org.id, template_id
+        )
 
         for pos, fid in enumerate(field_ids, start=1):
-            field = self.db.query(FormField).filter(FormField.id == fid).first()
-            if field:
-                field.position = pos
+            field = (
+                self.db.query(FormField)
+                .filter(
+                    FormField.id == fid,
+                    FormField.form_version_id == latest_version.id,
+                )
+                .first()
+            )
+            if not field:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND, detail="Field not found."
+                )
+            field.position = pos
         self.db.commit()
         return field_ids
 
