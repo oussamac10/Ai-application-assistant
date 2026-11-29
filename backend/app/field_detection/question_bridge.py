@@ -355,19 +355,41 @@ async def _prepare_translations(
     )
     approved_map = dict(_approved_catalog_labels(db, fields, user_language))
     for df in fields:
-        if df.label and df.label not in approved_map:
+        display_lbl = _display_label(df.label) if df.label else ""
+        if display_lbl:
             hit = learning_service.match_field_or_choice(
-                label=df.label,
+                label=display_lbl,
                 option_labels=[o.value for o in (df.options or [])] or None,
                 source_language=trusted_source or _DEFAULT_SOURCE_LANGUAGE,
                 organization_id=None,
                 candidates=global_candidates,
             )
             if hit:
-                pat, _score = hit
-                tr_entry = (pat.translations_json or {}).get(user_language)
-                if isinstance(tr_entry, dict) and tr_entry.get("label"):
-                    approved_map[df.label] = str(tr_entry["label"])
+                pat, score = hit
+                if score >= 0.75 and user_language != pat.source_language:
+                    tr_entry = (pat.translations_json or {}).get(user_language)
+                    if isinstance(tr_entry, dict) and tr_entry.get("label"):
+                        tr_lbl = str(tr_entry["label"]).strip()
+                        if tr_lbl and tr_lbl.lower() != display_lbl.strip().lower():
+                            if display_lbl not in approved_map:
+                                approved_map[display_lbl] = tr_lbl
+                            if df.label and df.label not in approved_map:
+                                approved_map[df.label] = tr_lbl
+                    for opt_item in pat.canonical_options_json or []:
+                        if not isinstance(opt_item, dict):
+                            continue
+                        o_val = str(opt_item.get("value") or "").strip()
+                        o_tr = str(
+                            (opt_item.get("translations") or {}).get(user_language)
+                            or ""
+                        ).strip()
+                        if (
+                            o_val
+                            and o_tr
+                            and o_tr.lower() != o_val.lower()
+                            and o_val not in approved_map
+                        ):
+                            approved_map[o_val] = o_tr
 
     translated = await translate_texts(
         texts,
@@ -533,7 +555,9 @@ async def create_session_from_confirmed_fields(
     never included either way.
     """
     usable_statuses = (
-        AUTO_USABLE_REVIEW_STATUSES if include_auto_usable else frozenset({"confirmed"})
+        AUTO_USABLE_REVIEW_STATUSES
+        if include_auto_usable
+        else frozenset({"confirmed", "edited"})
     )
     confirmed_fields = [
         field
@@ -624,6 +648,11 @@ async def create_session_from_confirmed_fields(
     )
 
     learning_service = FormPatternLearningService(db)
+    learning_service.record_confirmed_detection_curations(
+        detection_result,
+        source_language=source_language,
+        translations_by_language=translations_by_language,
+    )
     global_candidates = learning_service.load_candidates(
         organization_id=None, source_language=source_language
     )
@@ -637,8 +666,10 @@ async def create_session_from_confirmed_fields(
             field_type = _map_field_type(detected_field)
             learned_question_key: str | None = None
             learned_options_raw: list[dict[str, Any]] | None = None
+            learned_translations_raw: dict[str, dict[str, Any]] | None = None
+            learned_source_lang: str | None = None
             learned_match = learning_service.match_field_or_choice(
-                label=detected_field.label or "",
+                label=_display_label(detected_field.label or ""),
                 option_labels=[o.value for o in (detected_field.options or [])] or None,
                 source_language=source_language,
                 organization_id=None,
@@ -646,9 +677,12 @@ async def create_session_from_confirmed_fields(
             )
             if learned_match:
                 pat, score = learned_match
-                if score >= 0.85:
+                if score >= 0.75:
+                    learned_source_lang = pat.source_language
                     if pat.canonical_question_key:
                         learned_question_key = pat.canonical_question_key
+                    if pat.translations_json:
+                        learned_translations_raw = dict(pat.translations_json)
                     if field_type in (
                         "string",
                         "text",
@@ -659,21 +693,55 @@ async def create_session_from_confirmed_fields(
                         "phone",
                         "iban",
                         "number",
+                        "integer",
+                        "money",
+                        "address",
+                        "multiline_text",
                         "boolean",
                     ):
-                        field_type = pat.canonical_field_type
+                        field_type = (
+                            "integer"
+                            if pat.canonical_field_type == "number"
+                            else pat.canonical_field_type
+                        )
                     elif (
-                        field_type in ("string", "text")
-                        and pat.canonical_field_type in _CHOICE_TYPES
+                        field_type
+                        in ("string", "text", "single_choice", "multiple_choice")
+                        and pat.canonical_field_type
+                        in ("single_choice", "multiple_choice", "choice")
                         and pat.canonical_options_json
                     ):
-                        field_type = pat.canonical_field_type
+                        field_type = (
+                            "multiple_choice"
+                            if pat.canonical_field_type == "multiple_choice"
+                            else "single_choice"
+                        )
                         learned_options_raw = list(pat.canonical_options_json)
 
             display_source_label = _display_label(detected_field.label)
             label_translations = _translations_for(
                 display_source_label, translations_by_language
             )
+            if learned_translations_raw:
+                supported_langs = set(
+                    _supported_languages(
+                        source_language, user_language, output_language
+                    )
+                )
+                for lang_code, tr_data in learned_translations_raw.items():
+                    if (
+                        lang_code != source_language
+                        and lang_code != learned_source_lang
+                        and lang_code in supported_langs
+                        and isinstance(tr_data, dict)
+                        and tr_data.get("label")
+                    ):
+                        tr_lbl = str(tr_data["label"]).strip()
+                        if (
+                            tr_lbl
+                            and tr_lbl.lower() != display_source_label.strip().lower()
+                        ):
+                            label_translations[lang_code] = tr_lbl
 
             # Options live exclusively in the FormFieldOption rows created
             # via `options=` below (config_validation.py's strict per-type
@@ -685,10 +753,28 @@ async def create_session_from_confirmed_fields(
             options: list[OptionSchema] = []
             if field_type in _CHOICE_TYPES:
                 if detected_field.options:
+                    learned_opt_tr_by_val: dict[str, dict[str, str]] = {}
+                    for l_opt in learned_options_raw or []:
+                        if isinstance(l_opt, dict) and l_opt.get("value"):
+                            learned_opt_tr_by_val[
+                                str(l_opt["value"]).strip().lower()
+                            ] = l_opt.get("translations") or {}
                     for option in detected_field.options:
                         option_translations = _translations_for(
                             option.value, translations_by_language
                         )
+                        l_tr = (
+                            learned_opt_tr_by_val.get(option.value.strip().lower())
+                            or {}
+                        )
+                        for lang_k, lang_v in l_tr.items():
+                            if (
+                                lang_k != source_language
+                                and lang_k != learned_source_lang
+                                and lang_k in option_translations
+                                and lang_v
+                            ):
+                                option_translations[lang_k] = str(lang_v)
                         options.append(
                             OptionSchema(
                                 value=option.value,

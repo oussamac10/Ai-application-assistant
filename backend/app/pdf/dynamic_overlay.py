@@ -1449,7 +1449,10 @@ def render_form_version_overlay_pdf(
                 width=width,
                 height=height,
                 text=formatted_val,
-                multiline=(form_field.field_type == "textarea" or height > 36.0),
+                multiline=(
+                    form_field.field_type in ("multiline_text", "textarea")
+                    or height > 36.0
+                ),
             )
 
         for page_idx in range(page_count):

@@ -86,6 +86,7 @@ def _fold_text(text: str) -> str:
 def _clean_option_label(raw: str) -> str:
     cleaned = _ITEM_NUM_PREFIX.sub("", raw or "").strip()
     cleaned = re.sub(r"^\s*[☐☑✓✔□■\[\]\(\)xX]\s*", "", cleaned).strip()
+    cleaned = re.sub(r"(\w)-\s+([a-zäöüß])", r"\1\2", cleaned)
     return cleaned.strip(" :;,-.")
 
 
@@ -386,7 +387,8 @@ def _infer_col_metadata(
     row_index: int,
     infer_fn: Callable[[str, str], tuple[str, str, str | None, str]],
 ) -> tuple[str, str, str | None, str, list[dict[str, str]] | None]:
-    clean_hdr = _ITEM_NUM_PREFIX.sub("", header_text).strip(" :;") or "Feld"
+    dehyphenated = re.sub(r"(\w)-\s+([a-zäöüß])", r"\1\2", header_text or "")
+    clean_hdr = _ITEM_NUM_PREFIX.sub("", dehyphenated).strip(" :;") or "Feld"
     _, ftype, qkey, req = infer_fn(clean_hdr, raw_field_type)
     shorthand_opts = _shorthand_options_from_header(clean_hdr)
     if shorthand_opts:
@@ -574,6 +576,65 @@ def _group_borderless_table_rows(
     return best if len(best) >= 2 else []
 
 
+def _extract_option_text_beside_box(
+    words: list[tuple[Any, ...]],
+    gx0: float,
+    gy0: float,
+    gx1: float,
+    gy1: float,
+    right_lim: float,
+) -> str:
+    """Read 1- or 2-line wrapped option label directly to the right of a checkbox."""
+    cy = (gy0 + gy1) / 2.0
+    l1_words = sorted(
+        [
+            w
+            for w in words
+            if abs(((float(w[1]) + float(w[3])) / 2.0) - cy) <= 7.0
+            and gx1 + 0.5 <= float(w[0]) <= right_lim
+        ],
+        key=lambda w: float(w[0]),
+    )
+    if not l1_words:
+        return _clean_option_label(
+            _text_in_rect(words, gx1 + 1.0, gy0 - 5.0, right_lim, gy1 + 5.0)
+        )
+
+    kept_l1 = [l1_words[0]]
+    for w in l1_words[1:]:
+        if float(w[0]) - float(kept_l1[-1][2]) > 22.0:
+            break
+        kept_l1.append(w)
+    l1_txt = _clean_option_label(" ".join(str(w[4]) for w in kept_l1))
+    l1_x0 = float(kept_l1[0][0])
+    l1_bot = max(float(w[3]) for w in kept_l1)
+
+    l2_words = sorted(
+        [
+            w
+            for w in words
+            if 0.0 <= float(w[1]) - l1_bot <= 10.0
+            and abs(float(w[0]) - l1_x0) <= 12.0
+            and float(w[0]) <= right_lim
+        ],
+        key=lambda w: float(w[0]),
+    )
+    if l2_words:
+        kept_l2 = [l2_words[0]]
+        for w in l2_words[1:]:
+            if (
+                abs(float(w[1]) - float(kept_l2[0][1])) <= 3.5
+                and float(w[0]) - float(kept_l2[-1][2]) <= 18.0
+            ):
+                kept_l2.append(w)
+        l2_txt = _clean_option_label(" ".join(str(w[4]) for w in kept_l2))
+        if l2_txt and len((l1_txt + " " + l2_txt).split()) <= 5:
+            if l1_txt.endswith("-") and l2_txt[0].islower():
+                return f"{l1_txt[:-1]}{l2_txt}"
+            return f"{l1_txt} {l2_txt}".strip()
+    return l1_txt
+
+
 def _group_horizontal_choice_clusters(
     remaining_fields: list[dict[str, Any]],
     words: list[tuple[Any, ...]],
@@ -603,8 +664,8 @@ def _group_horizontal_choice_clusters(
             if abs(_center_y(nb) - _center_y(f["bbox"])) <= 12.0:
                 next_x0 = float(nb[0])
         right_lim = (next_x0 - 2.0) if next_x0 is not None else (gx1 + 110.0)
-        local_lbl = _clean_option_label(
-            _text_in_rect(words, gx1 + 1.0, gy0 - 5.0, right_lim, gy1 + 5.0)
+        local_lbl = _extract_option_text_beside_box(
+            words, gx0, gy0, gx1, gy1, right_lim
         )
         raw_lbl = str(f.get("label") or "")
         low_lbl = (local_lbl or raw_lbl).lower()
@@ -635,19 +696,38 @@ def _group_horizontal_choice_clusters(
             cx0, cy0, cx1, cy1 = cf["bbox"]
             nxt_x0 = cl[idx_c + 1][1]["bbox"][0] if idx_c + 1 < len(cl) else None
             r_lim = (nxt_x0 - 2.0) if nxt_x0 is not None else (cx1 + 110.0)
-            loc = _clean_option_label(
-                _text_in_rect(words, cx1 + 1.0, cy0 - 5.0, r_lim, cy1 + 5.0)
-            )
+            loc = _extract_option_text_beside_box(words, cx0, cy0, cx1, cy1, r_lim)
             fb = _clean_option_label(str(cf.get("label") or ""))
             resolved_labels.append(loc or fb or f"Option {idx_c + 1}")
 
         opt_tokens = [_fold_text(lbl) for lbl in resolved_labels]
         has_known_opt = any(tok in _KNOWN_CHOICE_KEYWORDS for tok in opt_tokens)
         u_bbox = _union_bbox([item[1]["bbox"] for item in cl])
-        heading_txt = _text_in_rect(
-            words, u_bbox[0] - 25.0, u_bbox[1] - 32.0, u_bbox[2] + 35.0, u_bbox[1] - 2.0
+        # Look left on the same line first (e.g., "An Ihrem Wohnwunsch interessiert? [_] ja [_] nein"),
+        # then look above the option cluster (e.g., "Aufenthaltsstatus bei ausländischer Staatsangehörigkeit").
+        left_heading = _text_in_rect(
+            words, 40.0, u_bbox[1] - 4.0, max(45.0, u_bbox[0] - 4.0), u_bbox[3] + 4.0
         )
-        heading_clean = _ITEM_NUM_PREFIX.sub("", heading_txt).strip(" :;")
+        above_heading = _text_in_rect(
+            words,
+            max(40.0, u_bbox[0] - 130.0),
+            u_bbox[1] - 24.0,
+            u_bbox[2] + 35.0,
+            u_bbox[1] - 2.0,
+        )
+        # Strip trailing parenthetical instruction notes from above heading
+        if " (" in above_heading:
+            above_head_prefix = above_heading.split(" (", 1)[0].strip()
+            if len(above_head_prefix) >= 4:
+                above_heading = above_head_prefix
+        raw_heading = (
+            left_heading
+            if (
+                left_heading and (len(left_heading.split()) >= 2 or "?" in left_heading)
+            )
+            else above_heading
+        )
+        heading_clean = _ITEM_NUM_PREFIX.sub("", raw_heading).strip(" :;")
         if not has_known_opt and not heading_clean and len(cl) < 3:
             continue
 
@@ -759,11 +839,47 @@ def structure_pdf_page_fields(
                     members.append((idx, f))
             band_members.append((b, members))
 
-        data_bands = [(b, m) for b, m in band_members if m]
-        if len(data_bands) >= 2:
-            first_data_idx = next(i for i, (_, m) in enumerate(band_members) if m)
+        # Split band_members into contiguous multi-row table runs with consistent column alignment
+        # so single-person form sections (Name, Anschrift, Familienstand) are never swept into a table.
+        contiguous_runs: list[
+            list[tuple[int, tuple[float, float], list[tuple[int, dict[str, Any]]]]]
+        ] = []
+        for b_idx, (b, members) in enumerate(band_members):
+            if not members:
+                continue
+            if contiguous_runs:
+                prev_b_idx, prev_b, prev_members = contiguous_runs[-1][-1]
+                # Adjacent band in grid (or separated only by 0 gap) and shares >= 2 aligned x0 columns
+                shares_border = abs(b[0] - prev_b[1]) <= 4.0
+                aligned_cols = sum(
+                    1
+                    for _, m_curr in members
+                    if any(
+                        abs(m_curr["bbox"][0] - m_prev["bbox"][0]) <= 18.0
+                        for _, m_prev in prev_members
+                    )
+                )
+                if (
+                    shares_border
+                    and len(members) >= 3
+                    and len(prev_members) >= 3
+                    and aligned_cols >= 3
+                ):
+                    contiguous_runs[-1].append((b_idx, b, members))
+                    continue
+            if len(members) >= 3:
+                contiguous_runs.append([(b_idx, b, members)])
+
+        valid_table_runs = [run for run in contiguous_runs if len(run) >= 2]
+        for run in valid_table_runs:
+            first_data_idx = run[0][0]
+            data_bands = [(b, m) for _, b, m in run]
             header_band = (
-                band_members[first_data_idx - 1][0] if first_data_idx > 0 else None
+                band_members[first_data_idx - 1][0]
+                if first_data_idx > 0
+                and abs(band_members[first_data_idx - 1][0][1] - data_bands[0][0][0])
+                <= 6.0
+                else None
             )
             table_top_y = header_band[0] if header_band else data_bands[0][0][0]
             table_title, table_desc = _detect_heading_above(

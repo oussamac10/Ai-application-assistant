@@ -177,6 +177,14 @@ class Settings(BaseSettings):
     HYBRID_MIN_MARK_COVERAGE: float = 0.75
     HYBRID_MIN_PAGE_COVERAGE: float = 0.75
 
+    # Set-of-Mark (SoM) Visual & Structural Grounding refinement pass.
+    # Deterministic structural anchor recovery runs locally before paid Azure
+    # escalation; optional multimodal Gemini Vision SoM grounding runs when
+    # HYBRID_SOM_GROUNDING_ENABLED is True (or AI_PROVIDER == "gemini" with
+    # GEMINI_API_KEY configured).
+    HYBRID_SOM_GROUNDING_ENABLED: bool = False
+    HYBRID_SOM_MAX_PAGES: int = 10
+
     # "auto": review_status is assigned automatically per the thresholds above
     # and the normal-user upload flow generates questions without a manual
     # review step. "manual": preserves the exact Phase 11 behavior — every
@@ -203,6 +211,7 @@ class Settings(BaseSettings):
     # Google Gemini
     GEMINI_API_KEY: str | None = None
     GEMINI_MODEL: str = "gemini-3.5-flash"
+    GEMINI_EMBEDDING_MODEL: str = "gemini-embedding-001"
     GEMINI_BASE_URL: str = "https://generativelanguage.googleapis.com/v1beta"
     GEMINI_REQUEST_TIMEOUT_SECONDS: int = 30
     GEMINI_MAX_RETRIES: int = 2
@@ -495,6 +504,8 @@ class Settings(BaseSettings):
             )
         if self.HYBRID_MAX_ESCALATION_PAGES <= 0:
             raise ValueError("HYBRID_MAX_ESCALATION_PAGES must be a positive integer.")
+        if self.HYBRID_SOM_MAX_PAGES <= 0:
+            raise ValueError("HYBRID_SOM_MAX_PAGES must be a positive integer.")
         for name in (
             "HYBRID_MIN_LABEL_COVERAGE",
             "HYBRID_MIN_MARK_COVERAGE",

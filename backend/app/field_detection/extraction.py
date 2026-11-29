@@ -172,6 +172,34 @@ def _merge_vertical_segments(
     return [(m[0], m[1], m[2]) for m in sorted(merged, key=lambda s: (s[0], s[1]))]
 
 
+def _is_light_shaded_fill(fill: Any) -> bool:
+    """True when `fill` is a non-white light tint suitable for a borderless
+    shaded input box (e.g. light grey `(0.92, 0.92, 0.92)` or pastel blue
+    `(0.90, 0.94, 0.98)`), excluding pure white backgrounds (`>= 0.985`) and
+    dark banners/headers."""
+    if fill is None:
+        return False
+    if isinstance(fill, (int, float)):
+        val = float(fill)
+        return 0.65 <= val < 0.985
+    if isinstance(fill, (tuple, list)) and len(fill) >= 1:
+        try:
+            channels = [float(c) for c in fill[:4]]
+        except (TypeError, ValueError):
+            return False
+        if len(channels) == 1:
+            return 0.65 <= channels[0] < 0.985
+        if len(channels) == 3:
+            r, g, b = channels
+            lum = 0.299 * r + 0.587 * g + 0.114 * b
+            return 0.65 <= lum < 0.985 and min(r, g, b) >= 0.55
+        if len(channels) == 4:
+            # CMYK: light tint has zero/low black and modest ink coverage
+            c, m, y, k = channels
+            return k <= 0.25 and 0.015 <= max(c, m, y, k) <= 0.35
+    return False
+
+
 def _decompose_vector_primitives(
     drawings: list[dict[str, Any]],
 ) -> tuple[
@@ -199,6 +227,7 @@ def _decompose_vector_primitives(
         dtype = drawing.get("type")
         drect = drawing.get("rect")
         items = list(drawing.get("items") or [])
+        has_light_fill = _is_light_shaded_fill(drawing.get("fill"))
 
         # Whole-drawing marker check first (preserves Bezier radio circles).
         whole_glyph = _marker_glyph_for_drawing(drawing)
@@ -207,7 +236,8 @@ def _decompose_vector_primitives(
             continue
 
         # Filled thin rules (some exporters render underlines/dividers as thin
-        # filled rectangles rather than stroked lines).
+        # filled rectangles rather than stroked lines) or borderless shaded
+        # input rectangles (dtype in ("f", "fs") with a light non-white tint).
         if dtype == "f" and drect is not None:
             if (
                 drect.width >= _MIN_REGION_WIDTH
@@ -216,14 +246,25 @@ def _decompose_vector_primitives(
                 h_segments.append(
                     (drect.x0, drect.x1, (drect.y0 + drect.y1) / 2.0, drect.height)
                 )
-            elif drect.width <= 3.0 and drect.height >= 10.0:
+                continue
+            if drect.width <= 3.0 and drect.height >= 10.0:
                 v_segments.append(((drect.x0 + drect.x1) / 2.0, drect.y0, drect.y1))
-            continue
+                continue
+            if not has_light_fill:
+                continue
 
-        if dtype not in ("s", "fs") and drawing.get("color") is None:
+        if (
+            dtype not in ("s", "fs")
+            and drawing.get("color") is None
+            and not (dtype in ("f", "fs") and has_light_fill)
+        ):
             continue
 
         is_stroked_only = dtype == "s" or drawing.get("fill") is None
+        is_shaded_fill_only = (
+            dtype in ("f", "fs") and drawing.get("color") is None and has_light_fill
+        )
+        added_shaded_item = False
         idx = 0
         while idx < len(items):
             closed_rect = _closed_rect_from_four_lines(items, idx)
@@ -231,8 +272,11 @@ def _decompose_vector_primitives(
                 idx += 4
                 if is_stroked_only and _is_marker_sized_rect(closed_rect):
                     add_marker(_CHECKBOX_GLYPH, closed_rect)
-                elif closed_rect.width >= _MIN_REGION_WIDTH:
+                elif closed_rect.width >= _MIN_REGION_WIDTH and (
+                    not is_shaded_fill_only or 10.0 <= closed_rect.height <= 120.0
+                ):
                     boxes.append(closed_rect)
+                    added_shaded_item = True
                 continue
 
             item = items[idx]
@@ -241,10 +285,13 @@ def _decompose_vector_primitives(
                 r = item[1]
                 if is_stroked_only and _is_marker_sized_rect(r):
                     add_marker(_CHECKBOX_GLYPH, r)
-                elif r.width >= _MIN_REGION_WIDTH:
+                elif r.width >= _MIN_REGION_WIDTH and (
+                    not is_shaded_fill_only or 10.0 <= r.height <= 120.0
+                ):
                     boxes.append(r)
+                    added_shaded_item = True
                 idx += 1
-            elif op == "l":
+            elif op == "l" and not is_shaded_fill_only:
                 p1, p2 = item[1], item[2]
                 dx = abs(p2.x - p1.x)
                 dy = abs(p2.y - p1.y)
@@ -280,6 +327,16 @@ def _decompose_vector_primitives(
                 idx = c_end
             else:
                 idx += 1
+
+        if (
+            dtype in ("f", "fs")
+            and has_light_fill
+            and not added_shaded_item
+            and drect is not None
+            and drect.width >= _MIN_REGION_WIDTH
+            and 10.0 <= drect.height <= 120.0
+        ):
+            boxes.append(drect)
 
     return markers, boxes, h_segments, v_segments
 
@@ -529,6 +586,30 @@ def _extract_ruled_regions(
         )
         if overlaps_grid:
             continue
+        encloses_sub_grid = any(
+            b["left_x"] >= r.x0 - 2.0
+            and b["x1"] <= r.x1 + 2.0
+            and b["y0"] >= r.y0 - 2.0
+            and b["y1"] <= r.y1 + 2.0
+            and (b["x1"] - b["left_x"]) < r.width * 0.98
+            for b in merged_bands
+        ) or (
+            sum(
+                1
+                for other in raw_boxes
+                if other != r
+                and other.width >= _MIN_REGION_WIDTH
+                and _MIN_BOX_HEIGHT <= other.height <= _MAX_BOX_HEIGHT
+                and other.x0 >= r.x0 - 2.0
+                and other.x1 <= r.x1 + 2.0
+                and other.y0 >= r.y0 - 2.0
+                and other.y1 <= r.y1 + 2.0
+                and (other.width * other.height) < (r.width * r.height) * 0.85
+            )
+            >= 2
+        )
+        if encloses_sub_grid:
+            continue
         regions.append(
             RuledRegion(
                 kind="box",
@@ -613,19 +694,30 @@ def _widget_parent_name(widget: Any) -> str | None:
         return None
 
 
-def extract_native_document_input(pdf_path: Path) -> DetectionDocumentInput:
+def extract_native_document_input(
+    pdf_path: Path | None = None,
+    *,
+    doc: fitz.Document | None = None,
+) -> DetectionDocumentInput:
     """Extracts native text tokens and AcroForm widgets via PyMuPDF.
 
     Coordinates are in PDF point space, already adjusted for each page's own
     rotation (PyMuPDF applies the /Rotate transform to both `get_text` and
     widget rects, matching what a viewer renders).
     """
-    try:
-        doc = fitz.open(pdf_path)
-    except Exception as e:
-        raise FieldDetectionProviderUnavailableError(
-            "Unable to open document for native extraction."
-        ) from e
+    owns_doc = False
+    if doc is None:
+        if pdf_path is None:
+            raise FieldDetectionProviderUnavailableError(
+                "Unable to open document for native extraction."
+            )
+        try:
+            doc = fitz.open(pdf_path)
+            owns_doc = True
+        except Exception as e:
+            raise FieldDetectionProviderUnavailableError(
+                "Unable to open document for native extraction."
+            ) from e
 
     try:
         pages: list[DetectionPageInput] = []
@@ -725,7 +817,8 @@ def extract_native_document_input(pdf_path: Path) -> DetectionDocumentInput:
             "Unable to extract native document content."
         ) from e
     finally:
-        doc.close()
+        if owns_doc and doc is not None:
+            doc.close()
 
 
 def _is_empty_box_border_hallucination(
@@ -778,35 +871,208 @@ def _normalize_ocr_line_words(
     return cleaned
 
 
-def _extract_raster_ruled_regions(
+def _token_overlaps_rect(
+    tb: BoundingBox,
+    rx0: float,
+    ry0: float,
+    rx1: float,
+    ry1: float,
+) -> bool:
+    """True when a confirmed OCR token overlaps a candidate raster checkbox."""
+    tx0, ty0 = tb.x, tb.y
+    tx1, ty1 = tb.x + tb.width, tb.y + tb.height
+    ix0, iy0 = max(tx0, rx0), max(ty0, ry0)
+    ix1, iy1 = min(tx1, rx1), min(ty1, ry1)
+    if ix1 > ix0 and iy1 > iy0:
+        return True
+    cx = tx0 + tb.width / 2.0
+    cy = ty0 + tb.height / 2.0
+    return rx0 - 1.0 <= cx <= rx1 + 1.0 and ry0 - 1.0 <= cy <= ry1 + 1.0
+
+
+def _detect_raster_checkbox_markers(
+    binary_raw: bytes,
+    w: int,
+    h: int,
+    sx: float,
+    sy: float,
+    tokens: list[DetectionToken],
+) -> tuple[DetectionToken, ...]:
+    """Detects small unfilled square raster checkbox markers (`[_]`, 8-28px at
+    150 DPI, squareness within 0.35, empty interior) that do not overlap any
+    confirmed text token."""
+    visited = bytearray(w * h)
+    marker_tokens: list[DetectionToken] = []
+    seen_boxes: list[tuple[int, int, int, int]] = []
+
+    for y in range(2, h - 8):
+        row_offset = y * w
+        for x in range(2, w - 8):
+            start_idx = row_offset + x
+            if not binary_raw[start_idx] or visited[start_idx]:
+                continue
+
+            visited[start_idx] = 1
+            stack = [start_idx]
+            min_x = max_x = x
+            min_y = max_y = y
+            count = 0
+            aborted = False
+
+            while stack:
+                curr = stack.pop()
+                cy, cx = divmod(curr, w)
+                count += 1
+                if cx < min_x:
+                    min_x = cx
+                if cx > max_x:
+                    max_x = cx
+                if cy < min_y:
+                    min_y = cy
+                if cy > max_y:
+                    max_y = cy
+
+                if max_x - min_x > 34 or max_y - min_y > 34 or count > 600:
+                    aborted = True
+                    continue
+
+                for ny in (cy - 1, cy, cy + 1):
+                    if 0 <= ny < h:
+                        nrow = ny * w
+                        for nx in (cx - 1, cx, cx + 1):
+                            if 0 <= nx < w:
+                                nidx = nrow + nx
+                                if binary_raw[nidx] and not visited[nidx]:
+                                    visited[nidx] = 1
+                                    stack.append(nidx)
+
+            if aborted:
+                continue
+
+            bw = max_x - min_x + 1
+            bh = max_y - min_y + 1
+            if not (8 <= bw <= 28 and 8 <= bh <= 28):
+                continue
+            if abs(bw - bh) > _MARKER_SQUARENESS_TOLERANCE * max(bw, bh):
+                continue
+
+            band = max(2, min(3, min(bw, bh) // 4))
+            top_cols = sum(
+                1
+                for xx in range(min_x, max_x + 1)
+                if any(binary_raw[yy * w + xx] for yy in range(min_y, min_y + band))
+            )
+            bot_cols = sum(
+                1
+                for xx in range(min_x, max_x + 1)
+                if any(
+                    binary_raw[yy * w + xx] for yy in range(max_y - band + 1, max_y + 1)
+                )
+            )
+            left_rows = sum(
+                1
+                for yy in range(min_y, max_y + 1)
+                if any(binary_raw[yy * w + xx] for xx in range(min_x, min_x + band))
+            )
+            right_rows = sum(
+                1
+                for yy in range(min_y, max_y + 1)
+                if any(
+                    binary_raw[yy * w + xx] for xx in range(max_x - band + 1, max_x + 1)
+                )
+            )
+            if (
+                top_cols < bw * 0.65
+                or bot_cols < bw * 0.65
+                or left_rows < bh * 0.65
+                or right_rows < bh * 0.65
+            ):
+                continue
+
+            ix0 = min_x + band
+            ix1 = max_x - band
+            iy0 = min_y + band
+            iy1 = max_y - band
+            if ix1 < ix0 or iy1 < iy0:
+                continue
+            interior_area = (ix1 - ix0 + 1) * (iy1 - iy0 + 1)
+            interior_hits = sum(
+                1
+                for yy in range(iy0, iy1 + 1)
+                for xx in range(ix0, ix1 + 1)
+                if binary_raw[yy * w + xx]
+            )
+            if interior_hits > interior_area * 0.15:
+                continue
+
+            if any(
+                abs(min_x - sx0) <= 3 and abs(min_y - sy0) <= 3
+                for sx0, sy0, _sx1, _sy1 in seen_boxes
+            ):
+                continue
+
+            rx0 = min_x * sx
+            ry0 = min_y * sy
+            rx1 = (max_x + 1) * sx
+            ry1 = (max_y + 1) * sy
+            if any(
+                t.text.strip().lower() not in _TICK_GLYPHS
+                and _token_overlaps_rect(t.bounding_box, rx0, ry0, rx1, ry1)
+                for t in tokens
+            ):
+                continue
+
+            seen_boxes.append((min_x, min_y, max_x, max_y))
+            marker_tokens.append(
+                DetectionToken(
+                    text=_CHECKBOX_GLYPH,
+                    confidence=0.9,
+                    bounding_box=BoundingBox(
+                        x=max(0.0, rx0),
+                        y=max(0.0, ry0),
+                        width=max(1.0, rx1 - rx0),
+                        height=max(1.0, ry1 - ry0),
+                    ),
+                    source="ocr",
+                )
+            )
+
+    return tuple(marker_tokens)
+
+
+def extract_raster_markers_and_cells(
     page: fitz.Page,
     page_number: int,
     target_width: int,
     target_height: int,
     tokens: list[DetectionToken],
-) -> tuple[RuledRegion, ...]:
-    """Detects drawn input boxes and horizontal underlines on raster/scanned PDF
-    pages using local background subtraction in Pillow, returning regions in the
-    OCR page's `(target_width, target_height)` pixel coordinate space."""
+) -> tuple[tuple[RuledRegion, ...], tuple[DetectionToken, ...]]:
+    """Detects drawn input boxes, 2D table grid cells, horizontal underlines,
+    and small unfilled square checkbox markers (`[_]`) on raster/scanned PDF
+    pages using local background subtraction in Pillow, returning all geometry
+    in the OCR page's `(target_width, target_height)` pixel coordinate space."""
     if target_width <= 0 or target_height <= 0:
-        return ()
+        return (), ()
 
     from PIL import Image, ImageChops, ImageFilter
 
     pix = page.get_pixmap(dpi=150, colorspace=fitz.csGRAY, alpha=False)
     w, h = pix.width, pix.height
     if w <= 0 or h <= 0:
-        return ()
+        return (), ()
 
     gray = Image.frombytes("L", (w, h), pix.samples)
     blurred = gray.filter(ImageFilter.BoxBlur(15))
     diff = ImageChops.subtract(blurred, gray)
     binary = diff.point(lambda v: 255 if v >= 10 else 0)
 
-    # Mask out confirmed OCR word regions so dense letter strokes never bridge
-    # into synthetic underlines or boxes.
+    sx = float(target_width) / float(w)
+    sy = float(target_height) / float(h)
     inv_sx = w / float(target_width)
     inv_sy = h / float(target_height)
+
+    # Mask out confirmed OCR word regions so dense letter strokes never bridge
+    # into synthetic underlines, boxes, or false checkbox squares.
     for token in tokens:
         if token.confidence < 0.55:
             continue
@@ -817,6 +1083,9 @@ def _extract_raster_ruled_regions(
         y1 = min(h, int((tb.y + tb.height) * inv_sy) + 1)
         if x1 > x0 and y1 > y0:
             binary.paste(0, (x0, y0, x1, y1))
+
+    binary_raw = binary.tobytes()
+    marker_tokens = _detect_raster_checkbox_markers(binary_raw, w, h, sx, sy, tokens)
 
     thick = binary.filter(ImageFilter.MaxFilter(3))
     h_mask = thick.filter(ImageFilter.BoxBlur((25, 0))).point(
@@ -860,89 +1129,200 @@ def _extract_raster_ruled_regions(
             merged.append({"y0": y, "y1": y, "x0": x0, "x1": x1})
 
     thick_raw = thick.tobytes()
-    used: set[int] = set()
-    regions: list[RuledRegion] = []
-    sx = float(target_width) / float(w)
-    sy = float(target_height) / float(h)
+    for seg in merged:
+        ty = (seg["y0"] + seg["y1"]) // 2
+        lx, rx = seg["x0"], seg["x1"]
+        while lx > 0 and any(thick_raw[ty * w + max(0, lx - 1) : ty * w + lx + 2]):
+            lx -= 1
+        while rx < w - 1 and any(thick_raw[ty * w + rx - 1 : ty * w + min(w, rx + 2)]):
+            rx += 1
+        seg["lx"] = lx
+        seg["rx"] = rx
+        seg["ty"] = ty
 
+    # Discover enclosed bands between consecutive horizontal rules (handling
+    # both standalone 1-cell input boxes and multi-row / multi-column tables).
+    bands: list[dict[str, Any]] = []
     for i, top in enumerate(merged):
-        if i in used:
-            continue
-        ty = (top["y0"] + top["y1"]) // 2
-        best_box: tuple[int, int, int, int, int] | None = None
+        ty = top["ty"]
         for j in range(i + 1, len(merged)):
-            if j in used:
-                continue
             bot = merged[j]
-            by = (bot["y0"] + bot["y1"]) // 2
+            by = bot["ty"]
             dy = by - ty
             if dy < 12:
                 continue
             if dy > int(h * 0.25):
                 break
-            if abs(top["x0"] - bot["x0"]) <= 20 and abs(top["x1"] - bot["x1"]) <= 20:
-                lx = min(top["x0"], bot["x0"])
-                rx = max(top["x1"], bot["x1"])
-                while lx > 0 and any(
-                    thick_raw[ty * w + max(0, lx - 1) : ty * w + lx + 2]
-                ):
-                    lx -= 1
-                while rx < w - 1 and any(
-                    thick_raw[ty * w + rx - 1 : ty * w + min(w, rx + 2)]
-                ):
-                    rx += 1
-                left_hits = sum(
-                    1
-                    for yy in range(ty, by + 1)
-                    if any(thick_raw[yy * w + max(0, lx - 4) : yy * w + min(w, lx + 5)])
-                )
-                right_hits = sum(
-                    1
-                    for yy in range(ty, by + 1)
-                    if any(thick_raw[yy * w + max(0, rx - 4) : yy * w + min(w, rx + 5)])
-                )
-                if left_hits >= dy * 0.6 and right_hits >= dy * 0.6:
-                    best_box = (j, lx, ty, rx - lx, by - ty)
-                    break
+            if abs(top["x0"] - bot["x0"]) > 25 or abs(top["x1"] - bot["x1"]) > 25:
+                continue
 
-        if best_box is not None:
-            j, bx, by0, bw, bh = best_box
-            used.add(i)
-            used.add(j)
+            ox0 = max(top["lx"], bot["lx"])
+            ox1 = min(top["rx"], bot["rx"])
+            if ox1 - ox0 < min_seg_w:
+                continue
+
+            has_mid = any(
+                ty + 8 < merged[k]["ty"] < by - 8
+                and (
+                    min(ox1, merged[k]["rx"]) - max(ox0, merged[k]["lx"])
+                    >= (ox1 - ox0) * 0.65
+                )
+                for k in range(i + 1, j)
+            )
+            if has_mid:
+                continue
+
+            lx = min(top["lx"], bot["lx"])
+            rx = max(top["rx"], bot["rx"])
+            left_hits = sum(
+                1
+                for yy in range(ty, by + 1)
+                if any(thick_raw[yy * w + max(0, lx - 4) : yy * w + min(w, lx + 5)])
+            )
+            right_hits = sum(
+                1
+                for yy in range(ty, by + 1)
+                if any(thick_raw[yy * w + max(0, rx - 4) : yy * w + min(w, rx + 5)])
+            )
+            if left_hits < dy * 0.6 or right_hits < dy * 0.6:
+                continue
+
+            # Scan for interior vertical column dividers inside `[lx + 20, rx - 20]`.
+            raw_v_xs: list[int] = []
+            for vx in range(lx + 20, rx - 19):
+                v_hits = sum(
+                    1
+                    for yy in range(ty, by + 1)
+                    if any(thick_raw[yy * w + max(0, vx - 2) : yy * w + min(w, vx + 3)])
+                )
+                if v_hits >= dy * 0.65:
+                    raw_v_xs.append(vx)
+
+            dividers: list[int] = []
+            if raw_v_xs:
+                cluster = [raw_v_xs[0]]
+                for vx in raw_v_xs[1:]:
+                    if vx - cluster[-1] <= 8:
+                        cluster.append(vx)
+                    else:
+                        dividers.append(sum(cluster) // len(cluster))
+                        cluster = [vx]
+                dividers.append(sum(cluster) // len(cluster))
+
+            bands.append(
+                {
+                    "top_idx": i,
+                    "bot_idx": j,
+                    "lx": lx,
+                    "rx": rx,
+                    "ty": ty,
+                    "by": by,
+                    "dividers": dividers,
+                }
+            )
+            break
+
+    used_h: set[int] = set()
+    regions: list[RuledRegion] = []
+    min_cell_w_px = max(25, int(22.0 / max(sx, 0.1)))
+
+    for idx, band in enumerate(bands):
+        dividers = band["dividers"]
+        has_stack_neighbour = any(
+            other_idx != idx
+            and (
+                band["top_idx"] == other["bot_idx"]
+                or band["bot_idx"] == other["top_idx"]
+                or abs(band["ty"] - other["by"]) <= 6
+                or abs(other["ty"] - band["by"]) <= 6
+            )
+            and min(band["rx"], other["rx"]) - max(band["lx"], other["lx"])
+            >= (band["rx"] - band["lx"]) * 0.7
+            for other_idx, other in enumerate(bands)
+        )
+        is_grid_band = bool(dividers) or (
+            has_stack_neighbour and any(b["dividers"] for b in bands)
+        )
+        if not is_grid_band and (
+            band["top_idx"] in used_h or band["bot_idx"] in used_h
+        ):
+            continue
+
+        used_h.add(band["top_idx"])
+        used_h.add(band["bot_idx"])
+        if is_grid_band:
+            edges = [band["lx"], *dividers, band["rx"]]
+            bh = band["by"] - band["ty"]
+            for cx0, cx1 in zip(edges, edges[1:], strict=False):
+                if cx1 - cx0 >= min_cell_w_px and bh >= 12:
+                    regions.append(
+                        RuledRegion(
+                            kind="cell",
+                            page_number=page_number,
+                            bounding_box=BoundingBox(
+                                x=max(0.0, cx0 * sx),
+                                y=max(0.0, band["ty"] * sy),
+                                width=(cx1 - cx0) * sx,
+                                height=bh * sy,
+                            ),
+                        )
+                    )
+        else:
             regions.append(
                 RuledRegion(
                     kind="box",
                     page_number=page_number,
                     bounding_box=BoundingBox(
-                        x=bx * sx,
-                        y=by0 * sy,
-                        width=bw * sx,
-                        height=bh * sy,
+                        x=max(0.0, band["lx"] * sx),
+                        y=max(0.0, band["ty"] * sy),
+                        width=(band["rx"] - band["lx"]) * sx,
+                        height=(band["by"] - band["ty"]) * sy,
                     ),
                 )
             )
-        else:
-            seg_h = top["y1"] - top["y0"] + 1
-            if seg_h <= 6:
-                lx, rx = top["x0"], top["x1"]
-                while lx > 0 and thick_raw[ty * w + lx - 1]:
-                    lx -= 1
-                while rx < w - 1 and thick_raw[ty * w + rx + 1]:
-                    rx += 1
-                regions.append(
-                    RuledRegion(
-                        kind="underline",
-                        page_number=page_number,
-                        bounding_box=BoundingBox(
-                            x=lx * sx,
-                            y=ty * sy,
-                            width=(rx - lx) * sx,
-                            height=max(1.0, seg_h * sy),
-                        ),
-                    )
-                )
 
-    return tuple(regions)
+    for i, top in enumerate(merged):
+        if i in used_h:
+            continue
+        seg_h = top["y1"] - top["y0"] + 1
+        if seg_h <= 6:
+            lx, rx = top["lx"], top["rx"]
+            ty = top["ty"]
+            regions.append(
+                RuledRegion(
+                    kind="underline",
+                    page_number=page_number,
+                    bounding_box=BoundingBox(
+                        x=max(0.0, lx * sx),
+                        y=max(0.0, ty * sy),
+                        width=(rx - lx) * sx,
+                        height=max(1.0, seg_h * sy),
+                    ),
+                )
+            )
+
+    return tuple(regions), marker_tokens
+
+
+def _extract_raster_ruled_regions(
+    page: fitz.Page,
+    page_number: int,
+    target_width: int,
+    target_height: int,
+    tokens: list[DetectionToken],
+) -> tuple[RuledRegion, ...]:
+    """Detects drawn input boxes, 2D table grid cells, and horizontal underlines
+    on raster/scanned PDF pages using local background subtraction in Pillow,
+    returning regions in the OCR page's `(target_width, target_height)` pixel
+    coordinate space."""
+    regions, _markers = extract_raster_markers_and_cells(
+        page,
+        page_number,
+        target_width,
+        target_height,
+        tokens,
+    )
+    return regions
 
 
 def extract_ocr_document_input(
@@ -952,10 +1332,11 @@ def extract_ocr_document_input(
     OCRResult. Coordinates stay in the rendered-image pixel space OCR
     produced (see ADR 0009) — no AcroForm widgets exist for a scanned page.
 
-    When `source_pdf_path` is available on disk, drawn raster boxes and
-    underlines are also extracted in OCR pixel space so `detect_visual_fields`
-    associates scanned/camera form inputs with their labels just like native
-    flattened PDFs.
+    When `source_pdf_path` is available on disk, drawn raster boxes, 2D table
+    grid cells, underlines, and small unfilled square checkbox markers (`[_]`)
+    are also extracted in OCR pixel space so `detect_visual_fields` and
+    `detect_choice_groups` associate scanned/camera form inputs with their
+    labels just like native flattened PDFs.
     """
     pages: list[DetectionPageInput] = []
     fitz_doc: fitz.Document | None = None
@@ -996,13 +1377,16 @@ def extract_ocr_document_input(
                 page_idx = ocr_page.page_number - 1
                 if 0 <= page_idx < fitz_doc.page_count:
                     try:
-                        ruled_regions = _extract_raster_ruled_regions(
-                            fitz_doc.load_page(page_idx),
-                            ocr_page.page_number,
-                            ocr_page.width,
-                            ocr_page.height,
-                            tokens,
+                        ruled_regions, raster_markers = (
+                            extract_raster_markers_and_cells(
+                                fitz_doc.load_page(page_idx),
+                                ocr_page.page_number,
+                                ocr_page.width,
+                                ocr_page.height,
+                                tokens,
+                            )
                         )
+                        tokens.extend(raster_markers)
                     except Exception:
                         ruled_regions = ()
 

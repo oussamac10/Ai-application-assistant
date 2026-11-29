@@ -157,6 +157,11 @@ class GeminiAIProvider:
         self._max_retries = max_retries
         self._client_owner = client is None
         self._client = client or httpx.AsyncClient(timeout=self._timeout)
+        self.last_usage: dict[str, int] = {
+            "promptTokenCount": 0,
+            "candidatesTokenCount": 0,
+            "totalTokenCount": 0,
+        }
 
     async def aclose(self) -> None:
         """Close the underlying HTTP client if this provider created it."""
@@ -259,6 +264,19 @@ class GeminiAIProvider:
 
                 response.raise_for_status()
                 data = response.json()
+                usage_meta = data.get("usageMetadata")
+                if isinstance(usage_meta, dict):
+                    prompt_tokens = int(usage_meta.get("promptTokenCount") or 0)
+                    candidates_tokens = int(usage_meta.get("candidatesTokenCount") or 0)
+                    total_tokens = int(
+                        usage_meta.get("totalTokenCount")
+                        or (prompt_tokens + candidates_tokens)
+                    )
+                    self.last_usage = {
+                        "promptTokenCount": prompt_tokens,
+                        "candidatesTokenCount": candidates_tokens,
+                        "totalTokenCount": total_tokens,
+                    }
                 candidates = data.get("candidates") or []
                 if not candidates:
                     raise AIProviderMalformedResponseError(
